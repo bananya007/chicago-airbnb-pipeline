@@ -10,10 +10,10 @@ Inside Airbnb snapshots → Airflow → Amazon S3 → Snowpipe → Snowflake RAW
 
 ### Components
 
-- **Source:** Inside Airbnb Chicago CSV snapshots for listings, calendar, and reviews.
+- **Source:** [Inside Airbnb](https://insideairbnb.com/get-the-data/) Chicago CSV snapshots for listings, calendar, and reviews, published roughly quarterly.
 - **Object storage:** Amazon S3, organized as `raw/<entity>/dt=<snapshot_date>/`.
 - **Ingestion:** Snowflake external stage and three Snowpipes using S3 event notifications.
-- **Warehouse:** Snowflake database `AIRBNB`, with `RAW`, staging, marts, and audit schemas.
+- **Warehouse:** Snowflake database `AIRBNB`. Ingestion lands in `RAW` and load monitoring lives in `AUDIT`; dbt builds `<target schema>_STAGING` and `<target schema>_MARTS` (`DBT_ANANYA_STAGING` and `DBT_ANANYA_MARTS` by default).
 - **Transformation:** dbt models using staging views, SCD Type 2 dimensions, and fact tables.
 - **Orchestration:** Apache Airflow running in Docker Compose.
 - **Validation:** dbt tests plus GitHub Actions Python compilation and dbt parse checks.
@@ -24,16 +24,21 @@ The warehouse retains every snapshot and derives history from the snapshot date.
 
 - `stg_listings`: one row per listing and snapshot date.
 - `stg_calendar`: one row per listing, calendar date, and snapshot date.
+- `stg_hosts`: one row per host and snapshot date, deduplicated from listings.
 - `stg_reviews`: one row per listing and review.
 - `dim_listing`: SCD Type 2 listing history.
 - `dim_host`: SCD Type 2 host history.
 - `dim_date`: reusable calendar dimension.
-- `fact_calendar_day`: daily listing availability and pricing facts.
+- `fact_calendar_day`: daily listing availability and minimum-night facts, incremental with a merge on the calendar-day key. Inside Airbnb removed calendar prices in 2026 (and the 2025 column is empty), so pricing comes from the listings file.
 - `fct_reviews`: review facts.
-- `est_occupancy`: scenario-based occupancy and revenue estimates.
-- `pricing_gap`: current listing price compared with peer medians.
+- `est_occupancy`: monthly occupancy and revenue estimates per listing under three review-rate scenarios (30.5%, 50%, 72% of stays leave a review), assuming at least a 3-night stay and capping occupancy at 70%. Minimum nights come from the calendar where it covers the month; otherwise both price and minimum nights fall back to the listing's latest snapshot.
+- `pricing_gap`: each listing's current price compared with the median of listings in the same neighbourhood and room type (reported only when there are at least 5 peers).
 
-Surrogate keys are deterministic hashes of the model grain. This keeps keys stable across reruns while allowing multiple historical versions of the same listing or host.
+Surrogate keys are deterministic hashes of the model grain. This keeps keys stable across reruns while allowing multiple historical versions of the same listing or host. Facts that can't be matched to a dimension version point at an `Unknown` member (`-1`) instead of being dropped, and a warning test tracks how often that happens.
+
+### Handling upstream schema changes
+
+Inside Airbnb changes file layouts between vintages: the 2026 listings file added 11 columns and the 2026 calendar file dropped `price` and `adjusted_price`. Because Snowpipe maps columns by position, these changes shifted values into the wrong columns. The corrective reloads, mapped by name against each vintage's header, are in `snowflake/backfills/`.
 
 ## Reliability design
 
@@ -59,15 +64,21 @@ Manual runs accept an exact `snapshot_date` override. The DAG downloads and relo
 
 ## Local setup
 
-Create `.env` in the repository root with the Snowflake credentials and AWS configuration described in `airflow/.env.example`. The AWS CLI profile mounted into the container must have permission to upload to the configured S3 bucket.
-
-Start Airflow:
+1. **Snowflake:** run the scripts in `snowflake/setup/` in order (`01` to `07`), then create the three pipes in `snowflake/pipes/`. Point the S3 bucket's event notifications at the pipes' notification channel (`SHOW PIPES` lists it).
+2. **Environment:** create `.env` in the repository root with the Snowflake credentials, S3 bucket, and optional alert settings described in `airflow/.env.example`. The AWS CLI profile in `~/.aws` is mounted into the container and must have permission to upload to the bucket.
+3. **Airflow:**
 
 ```bash
 docker compose -f airflow/docker-compose.yml up -d --build
 ```
 
-Open `http://localhost:8080`, unpause `chicago_airbnb_snapshot_load`, and trigger it with an optional `snapshot_date` override.
+Open `http://localhost:8080` and sign in as `admin`. Airflow standalone generates the password on first start:
+
+```bash
+docker compose -f airflow/docker-compose.yml exec airflow cat /opt/airflow/standalone_admin_password.txt
+```
+
+Unpause `chicago_airbnb_snapshot_load` and trigger it, optionally with a `snapshot_date` override.
 
 ## dbt commands
 
@@ -77,7 +88,7 @@ dbt deps
 dbt build --profiles-dir ../airflow/include --target prod
 ```
 
-The project currently contains 27 dbt tests covering uniqueness, nullability, relationships, SCD2 windows, positive prices, occupancy bounds, and orphan-row share.
+The project contains 33 dbt tests: 29 schema tests covering uniqueness, nullability, relationships, and accepted values, plus 4 singular tests for SCD2 windows, positive prices, occupancy bounds, and orphan-row share.
 
 ## CI
 
@@ -96,7 +107,7 @@ GitHub Actions runs on pull requests and pushes to `main`. It compiles Python so
 airflow/          Airflow image, DAG, Compose runtime, and dbt profile
 airbnb_pipeline/  dbt project, staging models, marts, macros, and tests
 ingestion/        Source download utilities
-snowflake/        Warehouse, stage, pipe, and load-audit SQL
+snowflake/        Warehouse, stage, pipe, load-audit, and backfill SQL
 .github/          CI workflow
 data/             Local-only downloaded snapshots
 ```
