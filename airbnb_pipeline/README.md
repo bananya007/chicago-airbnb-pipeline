@@ -1,15 +1,20 @@
-Welcome to your new dbt project!
+# airbnb_pipeline (dbt project)
 
-### Using the starter project
+dbt project for the Chicago Airbnb pipeline. See the [repository README](../README.md) for the full architecture, data model, and setup.
 
-Try running the following commands:
-- dbt run
-- dbt test
+```text
+models/staging/   stg_listings, stg_hosts, stg_calendar, stg_reviews (views over AIRBNB.RAW)
+models/marts/     dim_listing, dim_host, dim_date, fact_calendar_day, fct_reviews,
+                  est_occupancy, pricing_gap
+macros/           extract_snapshot_date: parses dt=YYYY-MM-DD from the S3 file path
+tests/            singular tests: SCD2 windows, positive prices, occupancy bounds, orphan share
+```
 
+Run from this directory:
 
-### Resources:
-- Learn more about dbt [in the docs](https://docs.getdbt.com/docs/introduction)
-- Check out [Discourse](https://discourse.getdbt.com/) for commonly asked questions and answers
-- Join the [chat](https://community.getdbt.com/) on Slack for live discussions and support
-- Find [dbt events](https://events.getdbt.com) near you
-- Check out [the blog](https://blog.getdbt.com/) for the latest news on dbt's development and best practices
+```bash
+dbt deps
+dbt build --profiles-dir ../airflow/include --target prod
+```
+
+The profile reads Snowflake credentials from the `AIRBNB_SNOWFLAKE_*` environment variables listed in `airflow/.env.example`.
